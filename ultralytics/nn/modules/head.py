@@ -171,6 +171,21 @@ class Detect(nn.Module):
             y = self.postprocess(y.permute(0, 2, 1))
         return y if self.export else (y, preds)
 
+    # ★★★★★++++++++++++++++++++++ RDK X5 专用逻辑 ++++++++++++++++++++++★★★★★
+    def forward(self, x):
+        """Modified for Horizon RDK X5 (BPU) Deployment."""
+        result = []
+        for i in range(self.nl):
+            # 输出 bbox 预测分支 (cv3)
+            result.append(self.cv3[i](x[i]).permute(0, 2, 3, 1).contiguous())
+            # 输出 class 预测分支 (cv2)
+            result.append(self.cv2[i](x[i]).permute(0, 2, 3, 1).contiguous())
+            
+        # 返回 6 个独立的特征图 (3个尺度 x 2个分支)
+        return result
+    # ★★★★★++++++++++++++++++++++ RDK X5 专用逻辑 ++++++++++++++++++++++★★★★★
+
+
     def _inference(self, x: dict[str, torch.Tensor]) -> torch.Tensor:
         """Decode predicted bounding boxes and class probabilities based on multiple-level feature maps.
 
@@ -404,6 +419,8 @@ class Segment26(Segment):
 
     def forward(self, x: list[torch.Tensor]) -> tuple | list[torch.Tensor] | dict[str, torch.Tensor]:
         """Return model outputs and mask coefficients if training, otherwise return outputs and mask coefficients."""
+        if self.export and not self.training:
+            return self.export_forward(x)
         outputs = Detect.forward(self, x)
         preds = outputs[1] if isinstance(outputs, tuple) else outputs
         proto = self.proto(x)  # mask protos
@@ -418,6 +435,22 @@ class Segment26(Segment):
         if self.training:
             return preds
         return (outputs, proto) if self.export else ((outputs[0], proto), preds)
+
+    def export_forward(self, x: list[torch.Tensor]) -> tuple[torch.Tensor, ...]:
+        """Return split head outputs for export: decoded boxes, class scores, mask coefficients and mask protos.
+
+        Unlike the default export path this skips the end-to-end top-k post-processing so that each head branch
+        stays a separate ONNX output for downstream (e.g. NPU) post-processing.
+
+        Args:
+            x (list[torch.Tensor]): List of P3/P4/P5 feature maps.
+
+        Returns:
+            (tuple[torch.Tensor, ...]): Boxes (B,4,anchors), scores (B,nc,anchors), mask coefficients (B,nm,anchors)
+                and mask protos (B,nm,H,W).
+        """
+        preds = self.forward_head(x, **(self.one2one if self.end2end else self.one2many))
+        return self._get_decode_boxes(preds), preds["scores"].sigmoid(), preds["mask_coefficient"], self.proto(x)
 
     def fuse(self) -> None:
         """Remove the one2many head and extra part of proto module for inference optimization."""

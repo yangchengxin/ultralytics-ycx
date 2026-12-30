@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
-"""Download official Ultralytics YOLO26 pretrained weights for detect, segment, pose and depth tasks.
+"""Download official Ultralytics pretrained weights (YOLO26 and YOLOv8) for detect, segment, pose, depth, obb and cls.
 
 Weights are fetched from the Ultralytics GitHub release assets (default tag: v8.4.0). The script only uses the
 Python standard library, so it works in any environment (including ones without torch/cv2 installed) and supports
@@ -15,6 +15,9 @@ Examples:
 
     # all sizes for detect + segment
     python download_weights.py -t detect segment -s all
+
+    # YOLOv8 weights (v8 has obb/cls but no depth)
+    python download_weights.py --prefix yolov8
 
     # download into ./weights with 4 parallel connections
     python download_weights.py -s n s m l x -j 4 -d weights
@@ -43,9 +46,16 @@ TASK_SUFFIX = {
     "segment": "-seg",
     "pose": "-pose",
     "depth": "-depth",
+    "obb": "-obb",
+    "cls": "-cls",
+}
+# 每个模型系列实际发布的任务(YOLOv8 没有 depth, 但有 obb/cls)
+PREFIX_TASKS = {
+    "yolo26": ("detect", "segment", "pose", "depth"),
+    "yolov8": ("detect", "segment", "pose", "obb", "cls"),
 }
 SIZE_ORDER = "nsmlx"
-MIN_BYTES = 1_000_000  # every YOLO26 weight is well above 1 MB
+MIN_BYTES = 1_000_000  # every YOLO26 / YOLOv8 weight is well above 1 MB
 CHUNK_SIZE = 1 << 20  # 1 MiB
 
 
@@ -161,17 +171,22 @@ def _download_to(url: str, part: Path, dest: Path, name: str, *, timeout: float,
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Download official Ultralytics YOLO26 pretrained weights (detect / segment / pose / depth).",
+        description="Download official Ultralytics pretrained weights (YOLO26 / YOLOv8).",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
+    )
+    parser.add_argument(
+        "--prefix",
+        default="yolo26",
+        help=f"model name prefix, one of: {', '.join(PREFIX_TASKS)} (default: yolo26)",
     )
     parser.add_argument(
         "-t",
         "--tasks",
         nargs="+",
         choices=list(TASK_SUFFIX),
-        default=list(TASK_SUFFIX),
-        help="tasks to download (default: all four)",
+        default=None,
+        help="tasks to download (default: every task published for --prefix)",
     )
     parser.add_argument(
         "-s",
@@ -200,13 +215,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--list", action="store_true", help="print URLs and exit without downloading")
     args = parser.parse_args(argv)
 
+    if args.prefix not in PREFIX_TASKS:
+        parser.error(f"unknown prefix '{args.prefix}'; choose from {', '.join(PREFIX_TASKS)}")
+    available = PREFIX_TASKS[args.prefix]
+    tasks = available if args.tasks is None else list(dict.fromkeys(args.tasks))
+    unsupported = [t for t in tasks if t not in available]
+    if unsupported:
+        parser.error(f"{args.prefix} has no {', '.join(unsupported)} weights; available: {', '.join(available)}")
+    args.tasks = tasks
+
     sizes = list(SIZE_ORDER) if "all" in args.sizes else args.sizes
     invalid = sorted(set(sizes) - set(SIZE_ORDER))
     if invalid:
         parser.error(f"invalid size(s): {', '.join(invalid)}; choose from {', '.join(SIZE_ORDER)} or 'all'")
     # Keep a stable order and drop duplicates.
     args.sizes = [s for s in SIZE_ORDER if s in sizes]
-    args.tasks = list(dict.fromkeys(args.tasks))
     if args.jobs < 1:
         parser.error("--jobs must be >= 1")
     return args
@@ -214,7 +237,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    names = build_model_names(args.tasks, args.sizes)
+    names = build_model_names(args.tasks, args.sizes, args.prefix)
 
     if args.list:
         for name in names:
